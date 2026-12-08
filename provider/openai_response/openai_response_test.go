@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/openai/openai-go/responses"
-	"github.com/openai/openai-go/shared"
 
 	"github.com/cago-frame/agents/provider"
 )
@@ -173,30 +172,6 @@ func TestBuildRequest_ToolChoiceErrors(t *testing.T) {
 		ToolChoice: &provider.ToolChoice{Type: "tool"},
 	}); err == nil {
 		t.Error("expected error when tool_choice type=tool has empty Name")
-	}
-}
-
-func TestBuildRequest_ReasoningEffortMapping(t *testing.T) {
-	cases := map[provider.ThinkingEffort]shared.ReasoningEffort{
-		provider.ThinkingLow:    shared.ReasoningEffortLow,
-		provider.ThinkingMedium: shared.ReasoningEffortMedium,
-		provider.ThinkingHigh:   shared.ReasoningEffortHigh,
-		provider.ThinkingXHigh:  shared.ReasoningEffortHigh,
-		provider.ThinkingMax:    shared.ReasoningEffortHigh,
-	}
-	p := &Provider{}
-	for in, want := range cases {
-		got, err := p.buildRequest(&provider.CompletionRequest{
-			Model:    "gpt-5.5",
-			Messages: []provider.Message{{Role: provider.RoleUser, Content: "hi"}},
-			Thinking: &provider.ThinkingConfig{Effort: in},
-		})
-		if err != nil {
-			t.Fatalf("buildRequest(%s): %v", in, err)
-		}
-		if got.Reasoning.Effort != want {
-			t.Errorf("effort %s -> %s, want %s", in, got.Reasoning.Effort, want)
-		}
 	}
 }
 

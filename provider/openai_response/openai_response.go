@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/openai/openai-go"
@@ -35,6 +36,11 @@ type Config struct {
 	BaseURL    string
 	APIKey     string
 	MaxRetries *int
+	// Headers 附加到每个请求上的自定义头，用于对接要求额外头的第三方网关。
+	Headers map[string]string
+	// HTTPClient 承载所有请求的 HTTP client，用于让调用方接入自己的代理 / 传输层。
+	// nil 时沿用 SDK 默认（http.DefaultClient）。
+	HTTPClient *http.Client
 }
 
 // Provider 实现 provider.Provider，基于 github.com/openai/openai-go responses 子包
@@ -51,6 +57,12 @@ func NewProvider(cfg Config) provider.Provider {
 	}
 	if cfg.MaxRetries != nil {
 		opts = append(opts, option.WithMaxRetries(*cfg.MaxRetries))
+	}
+	for k, v := range cfg.Headers {
+		opts = append(opts, option.WithHeader(k, v))
+	}
+	if cfg.HTTPClient != nil {
+		opts = append(opts, option.WithHTTPClient(cfg.HTTPClient))
 	}
 	return &Provider{client: openai.NewClient(opts...)}
 }
@@ -348,7 +360,11 @@ func (p *Provider) buildRequest(req *provider.CompletionRequest) (responses.Resp
 	}
 
 	if req.Thinking != nil {
-		out.Reasoning = shared.ReasoningParam{Effort: mapEffort(req.Thinking.Effort)}
+		// 不要 summary 的话 Responses API 不回传任何推理内容，调用方拿不到思考过程。
+		out.Reasoning = shared.ReasoningParam{
+			Effort:  mapEffort(req.Thinking.Effort),
+			Summary: shared.ReasoningSummaryAuto,
+		}
 	}
 
 	return out, nil
@@ -550,17 +566,19 @@ func buildTextConfig(rf *provider.ResponseFormat) (responses.ResponseTextConfigP
 	}
 }
 
-// mapEffort 把 cago 的 5 档 ThinkingEffort 折叠到 OpenAI 的 3 档（low/medium/high）。
-// xhigh / max 上溯到 high —— Responses API 当前没有更高档；如未来 SDK 暴露更细的
-// 档位再调整。
+// mapEffort 把 cago 的 5 档 ThinkingEffort 映射到 Responses API 的 reasoning.effort。
+// xhigh 原样透传（GPT-5.2 起支持）；OpenAI 没有 max 档，max 归到最高的 xhigh。
+// 某个模型不支持该档位时由 API 报错，不在这里静默降级。
 func mapEffort(e provider.ThinkingEffort) shared.ReasoningEffort {
 	switch e {
 	case provider.ThinkingLow:
 		return shared.ReasoningEffortLow
 	case provider.ThinkingMedium:
 		return shared.ReasoningEffortMedium
-	case provider.ThinkingHigh, provider.ThinkingXHigh, provider.ThinkingMax:
+	case provider.ThinkingHigh:
 		return shared.ReasoningEffortHigh
+	case provider.ThinkingXHigh, provider.ThinkingMax:
+		return shared.ReasoningEffort("xhigh")
 	default:
 		return shared.ReasoningEffortMedium
 	}

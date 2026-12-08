@@ -416,7 +416,7 @@ func (p *Provider) buildRequest(req *provider.CompletionRequest) (anthropic.Mess
 		params.ToolChoice = tc
 	}
 	if req.Thinking != nil {
-		params.Thinking = buildThinking(req.Thinking, maxTokens)
+		applyThinking(&params, req.Thinking, req.Model, maxTokens)
 	}
 	return params, nil
 }
@@ -525,6 +525,7 @@ func buildToolChoice(tc *provider.ToolChoice) (anthropic.ToolChoiceUnionParam, e
 	}
 }
 
+// buildThinking 旧版 enabled+budget_tokens 形态，供 4.6 之前的模型使用（见 applyThinking）。
 func buildThinking(cfg *provider.ThinkingConfig, maxTokens int64) anthropic.ThinkingConfigParamUnion {
 	var budget int64
 	switch cfg.Effort {
