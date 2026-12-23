@@ -47,7 +47,7 @@ for ev := range events {
 }
 ```
 
-需要同步糖：`runner.Wait(ctx, "...")` 等价 `Send + drain`。需要在 turn 进行中追加 user 内容：`runner.Steer(ctx, text, agent.WithSteerDisplay("@原始展示"))`。要让 UI 看到原始 `@srv1 status` 但模型只看到 mention 展开后的版本：`runner.Send(ctx, expandedBody, agent.WithSendDisplay("@srv1 status"))` —— `WithSendDisplay` / `WithSteerDisplay` 注入的 `DisplayTextBlock`（`Audience = ToUI`）进 conv 给 hook / UI 看，但 `BuildRequest` 因为它不含 `ToLLM` 自然过滤掉。UI 侧别直接遍历 `Message.Content`，调 `agent.RenderForDisplay(msg)` 拿 `DisplayMessage`，partial 状态 / ToolUse 流式 / DisplayText 优先级 / ToolUse+Result 配对都在里面做掉了。
+需要同步糖：`runner.Wait(ctx, "...")` 等价 `Send + drain`。需要在 turn 进行中追加 user 内容：`runner.Steer(ctx, text, agent.WithSteerDisplay("@原始展示"))`。带图片用 `runner.SteerBlocks(ctx, []agent.ContentBlock{...})`（`Steer` 即单个 `TextBlock` 的简写），消费时 `EventSteerConsumed.Blocks` 带回原始 block。只有本轮还有下一次模型请求带上它时，steer 才入会话并发 `EventSteerConsumed`；本轮先结束（`MaxSteps` / hook 停止 / 取消 / provider 出错 / 放弃迭代）则两者都不发生，也不会混进之后的轮次，宿主在本轮之后用 `runner.TakeUndeliveredSteers()` 按顺序取回一次（id、blocks、display text）。本轮已决定结束则返回 `agent.ErrSteerNoActiveTurn`。要让 UI 看到原始 `@srv1 status` 但模型只看到 mention 展开后的版本：`runner.Send(ctx, expandedBody, agent.WithSendDisplay("@srv1 status"))` —— `WithSendDisplay` / `WithSteerDisplay` 注入的 `DisplayTextBlock`（`Audience = ToUI`）进 conv 给 hook / UI 看，但 `BuildRequest` 因为它不含 `ToLLM` 自然过滤掉。UI 侧别直接遍历 `Message.Content`，调 `agent.RenderForDisplay(msg)` 拿 `DisplayMessage`，partial 状态 / ToolUse 流式 / DisplayText 优先级 / ToolUse+Result 配对都在里面做掉了。
 
 ## Quickstart（Claude Code 本地 CLI）
 
