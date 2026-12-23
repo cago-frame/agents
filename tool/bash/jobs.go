@@ -24,8 +24,9 @@ const (
 
 // JobManager 管理一组 bash 后台任务（shell_id → *Job）。线程安全。
 type JobManager struct {
-	mu   sync.Mutex
-	jobs map[string]*Job
+	mu         sync.Mutex
+	jobs       map[string]*Job
+	foreground []*foreground // 正在跑、可转后台的前台命令，按启动顺序
 }
 
 // NewJobManager 构造一个空 JobManager。

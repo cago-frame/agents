@@ -2,11 +2,7 @@ package bash
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"io"
-	"os/exec"
-	"sync"
 	"time"
 
 	agent "github.com/cago-frame/agents/agent"
@@ -17,77 +13,16 @@ import (
 // runBackground 启动一个后台 shell 进程，立刻返回带 shell_id 的 TextResult，
 // 后续输出由 bash_output 工具读，进程由 kill_shell 终止。
 func runBackground(ctx context.Context, cfg *config, displayCmd, resolvedCmd string) (*agent.ToolResultBlock, error) {
-	jobCtx, cancel := context.WithCancel(context.Background())
-
-	cmd := exec.CommandContext(jobCtx, cfg.shell, append(cfg.shellArgs, resolvedCmd)...) //nolint:gosec
-	if cfg.cwd != "" {
-		cmd.Dir = cfg.cwd
-	}
-	if cfg.env != nil {
-		cmd.Env = cfg.env
-	}
-	group := newProcGroup(cmd)
-	cmd.Cancel = group.kill
-
-	stdout, err := cmd.StdoutPipe()
+	proc, err := startProcess(cfg, resolvedCmd)
 	if err != nil {
-		cancel()
-		return nil, fmt.Errorf("bash: stdout pipe: %w", err)
+		return nil, err
 	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		cancel()
-		return nil, fmt.Errorf("bash: stderr pipe: %w", err)
-	}
-	if err := cmd.Start(); err != nil {
-		cancel()
-		return nil, fmt.Errorf("bash: start: %w", err)
-	}
-	group.started()
 
-	job := &Job{
-		ID:        newJobID(),
-		Command:   displayCmd,
-		StartedAt: time.Now(),
-		cmd:       cmd,
-		group:     group,
-		status:    StatusRunning,
-		cancel:    cancel,
-		doneCh:    make(chan struct{}),
-	}
+	job := newJob(displayCmd, time.Now(), proc)
 	cfg.jobs.register(job)
 
-	var pumpWG sync.WaitGroup
-	pumpWG.Add(2)
-	go pumpToJob(&pumpWG, stdout, job)
-	go pumpToJob(&pumpWG, stderr, job)
-
 	go func() {
-		awaitPumps(jobCtx, &pumpWG, stdout, stderr)
-		waitErr := cmd.Wait()
-		group.release()
-		job.mu.Lock()
-		job.endedAt = time.Now()
-		switch {
-		case job.killed:
-			job.status = StatusKilled
-		case waitErr == nil:
-			job.status = StatusCompleted
-			job.exitCode = 0
-		default:
-			var ee *exec.ExitError
-			if errors.As(waitErr, &ee) {
-				job.status = StatusCompleted
-				job.exitCode = ee.ExitCode()
-			} else {
-				job.status = StatusError
-				job.exitErr = waitErr
-				job.exitCode = -1
-			}
-		}
-		close(job.doneCh)
-		job.mu.Unlock()
-		cancel()
+		job.finish(proc.wait(job.write))
 	}()
 
 	// suppress unused-context warning from linter; ctx 是给 caller 用的，
@@ -98,22 +33,6 @@ func runBackground(ctx context.Context, cfg *config, displayCmd, resolvedCmd str
 		"Started bash %s (running in background). Use bash_output with shell_id=%q to retrieve stdout/stderr; kill_shell to terminate.",
 		job.ID, job.ID,
 	)), nil
-}
-
-func pumpToJob(wg *sync.WaitGroup, r io.Reader, j *Job) {
-	defer wg.Done()
-	buf := make([]byte, 4096)
-	for {
-		n, err := r.Read(buf)
-		if n > 0 {
-			j.mu.Lock()
-			j.output.Write(buf[:n])
-			j.mu.Unlock()
-		}
-		if err != nil {
-			return
-		}
-	}
 }
 
 // NewOutput 构造一个 bash_output 工具：按 shell_id 读取后台 bash 的累计输出。
