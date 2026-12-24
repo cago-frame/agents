@@ -18,6 +18,7 @@ func (r *Runner) runTurn(ctx context.Context, _ []ContentBlock) iter.Seq[Event] 
 	ctx, cancel := context.WithCancel(ctx)
 	r.mu.Lock()
 	r.cancelFn = cancel
+	r.closeSteerWindowLocked() // a never-iterated turn may have left steers queued
 	r.steerOpen = true
 	r.mu.Unlock()
 
@@ -25,7 +26,7 @@ func (r *Runner) runTurn(ctx context.Context, _ []ContentBlock) iter.Seq[Event] 
 		defer func() {
 			r.mu.Lock()
 			r.cancelFn = nil
-			r.steerOpen = false
+			r.closeSteerWindowLocked() // the iterator may have been abandoned
 			r.mu.Unlock()
 			cancel()
 		}()
@@ -72,9 +73,12 @@ func (r *Runner) runTurn(ctx context.Context, _ []ContentBlock) iter.Seq[Event] 
 			Middleware: asToolHookEntries(r.agent.cfg.toolMiddleware),
 		}
 
+	stepLoop:
 		for step := 0; step < r.agent.cfg.maxSteps; step++ {
 			// Drain any steered messages before building the next LLM request.
-			if !r.consumeSteerQueue(ctx, turnID, yield) {
+			// This and the final-reply continuations are the only drain points,
+			// so a consumed steer always has a request to travel in.
+			if _, ok := r.consumeSteers(ctx, turnID, false, yield); !ok {
 				return
 			}
 
@@ -142,8 +146,17 @@ func (r *Runner) runTurn(ctx context.Context, _ []ContentBlock) iter.Seq[Event] 
 							if ctx.Err() != nil {
 								r.cancelPartial(ctx, turnID, lastUsage, yield)
 							} else {
-								r.closeSteerWindow()
 								r.finalizePartial(StopEndTurn, lastUsage)
+								if step+1 < r.agent.cfg.maxSteps {
+									n, ok := r.consumeSteers(ctx, turnID, true, yield)
+									if !ok {
+										return
+									}
+									if n > 0 {
+										continue stepLoop
+									}
+								}
+								r.closeSteerWindow()
 								extras := r.runTurnEndHooks(ctx, StopEndTurn, lastUsage)
 								teEv := Event{Kind: EventTurnEnd, TurnID: turnID, StopReason: StopEndTurn, Usage: lastUsage}
 								r.dispatcher.emit(ctx, teEv)
@@ -258,8 +271,8 @@ func (r *Runner) runTurn(ctx context.Context, _ []ContentBlock) iter.Seq[Event] 
 			// chance to be consumed: a Steer accepted while the LLM was still
 			// streaming should be honored even if the model decided to stop.
 			// Auto-continue with the queued steers as user messages so the
-			// model can react. If nothing's queued, close the steer window
-			// atomically with the exit so any concurrent Steer cleanly fails.
+			// model can react. If nothing's queued, the window closes in the same
+			// critical section so any concurrent Steer cleanly fails.
 			//
 			// Note: we gate purely on len(toolUses), not on finishReason. Some
 			// Anthropic-compatible endpoints (e.g. DeepSeek's /anthropic/v1)
@@ -270,11 +283,20 @@ func (r *Runner) runTurn(ctx context.Context, _ []ContentBlock) iter.Seq[Event] 
 			// tool_use from leaking through the line-262 continue path when a
 			// concurrent Steer is queued.
 			if len(toolUses) == 0 {
-				if pending := r.drainSteer(); len(pending) > 0 {
-					if !r.appendAndEmitSteers(ctx, turnID, pending, yield) {
+				if step+1 < r.agent.cfg.maxSteps {
+					n, ok := r.consumeSteers(ctx, turnID, true, yield)
+					if !ok {
 						return
 					}
-					continue // next step starts a fresh LLM call with the steer(s) appended
+					if n > 0 {
+						continue // next step starts a fresh LLM call with the steer(s) appended
+					}
+				}
+				// A cancel that left steers unconsumed still ends as canceled.
+				if ctx.Err() != nil && r.hasQueuedSteers() {
+					r.cancelPartial(ctx, turnID, lastUsage, yield)
+					emitDone()
+					return
 				}
 				r.closeSteerWindow()
 				extras := r.runTurnEndHooks(ctx, stop, lastUsage)
@@ -377,10 +399,6 @@ func (r *Runner) runTurn(ctx context.Context, _ []ContentBlock) iter.Seq[Event] 
 				emitDone()
 				return
 			}
-			// Drain steer queue after tool dispatch, before next LLM call.
-			if !r.consumeSteerQueue(ctx, turnID, yield) {
-				return
-			}
 			// Loop back to next LLM call (next step).
 		}
 
@@ -406,7 +424,7 @@ func (r *Runner) cancelPartial(ctx context.Context, turnID string, usage *provid
 	r.mu.Lock()
 	idx := r.partialIndex
 	r.partialIndex = -1
-	r.steerOpen = false
+	r.closeSteerWindowLocked()
 	reason := r.cancelReason
 	r.cancelReason = ""
 	r.mu.Unlock()
@@ -422,7 +440,6 @@ func (r *Runner) cancelPartial(ctx context.Context, turnID string, usage *provid
 	if idx >= 0 {
 		r.conv.finalizePartial(idx, partialReason, reason, usage)
 	}
-	r.dropSteerQueue()
 	ev := Event{Kind: EventCancelled, TurnID: turnID, StopReason: stopReason, PartialReason: reason, Usage: usage}
 	r.dispatcher.emit(ctx, ev)
 	if !yield(ev) {

@@ -14,6 +14,7 @@ import (
 	compactorpkg "github.com/cago-frame/agents/agent/compactor"
 	"github.com/cago-frame/agents/provider"
 	"github.com/cago-frame/agents/tool"
+	"github.com/cago-frame/agents/tool/bash"
 	"github.com/cago-frame/agents/tool/subagent"
 )
 
@@ -25,7 +26,10 @@ const subagentToolDesc = "把任务委派给专长子 agent（explore / plan / g
 type System struct {
 	parent     *agent.Agent
 	subagents  []subagent.Entry // 实际使用的 entries（默认 + extra 合并后）
-	parentJobs interface{ StopAll() error }
+	parentJobs *bash.JobManager
+	// jobsMu 让 BackgroundRunning 与 Close 串行：Close 之后不再产生新的后台任务。
+	jobsMu     sync.Mutex
+	jobsClosed bool
 	closeOnce  sync.Once
 	closeErr   error
 
@@ -237,6 +241,9 @@ func (s *System) Close(ctx context.Context) error {
 			errs = append(errs, s.closeErr)
 			s.closeErr = nil
 		}
+		s.jobsMu.Lock()
+		defer s.jobsMu.Unlock()
+		s.jobsClosed = true
 		if s.parentJobs != nil {
 			if err := s.parentJobs.StopAll(); err != nil {
 				errs = append(errs, err)
@@ -245,6 +252,19 @@ func (s *System) Close(ctx context.Context) error {
 		s.closeErr = errors.Join(errs...)
 	})
 	return s.closeErr
+}
+
+// BackgroundRunning 把父 agent 正在跑的前台 bash 命令转成后台任务并返回 shell id；
+// 没有可转的命令或 System 已关闭时返回空。对应的工具调用立即返回、本轮继续，
+// 其他工具不受影响；转走的命令在 Close 时停掉。子 agent 的命令不转：父 agent
+// 读不到它们的输出。可从任意 goroutine 调用。
+func (s *System) BackgroundRunning() []string {
+	s.jobsMu.Lock()
+	defer s.jobsMu.Unlock()
+	if s.jobsClosed || s.parentJobs == nil {
+		return nil
+	}
+	return s.parentJobs.BackgroundRunning()
 }
 
 // parentSystemPromptForTest is a package-private test seam that returns the

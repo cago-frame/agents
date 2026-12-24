@@ -39,7 +39,7 @@ CI 跑 `golangci-lint` + `make test`。`example/` 下的 demo 不在 CI 里，�
 
 - 4 stage Hook：`PreToolUse` / `PostToolUse` / `UserPromptSubmit` / `TurnEnd`。`PreToolUseOutput.Decision = DecisionDeny` 反馈 deny 给模型；`UserPromptOutput.Decision = DecisionDeny` 立刻结束 turn（`StopReason = StopHook`）；`TurnEndOutput.EmittedEvents` 在 `EventTurnEnd` 之后追加 event（如 `EventCompacted`）。
 - `agent.OnEvent(filter, fn)` 是**纯旁路**观测入口；不要试图在 hook 里改 event。
-- `Runner.Send` / `Resend` / `Wait` / `Steer` / `Close`。`Steer(ctx, text, opts...)` 把侧通道引导塞进**当前** active turn（无 active turn 时报 `ErrSteerNoActiveTurn`）。`Wait` 是 `Send + drain` 的同步糖。
+- `Runner.Send` / `Resend` / `Wait` / `Steer` / `Close`。`Steer(ctx, text, opts...)` 把侧通道引导塞进**当前** active turn（无 active turn 时报 `ErrSteerNoActiveTurn`；带图片用 `SteerBlocks`）。只有本轮还有下一次模型请求时才入会话并发 `EventSteerConsumed`，否则宿主用 `TakeUndeliveredSteers()` 取回。`Wait` 是 `Send + drain` 的同步糖。
 - **Content blocks 走 audience 投影**：每个 block 实现 `ContentBlock` 接口（`Type()` + `Audience()`，规范源在 `agent/blocks/`），声明自己进哪几路投影——UI / LLM。两个投影都是纯函数：`BuildRequest` 过滤 `AudienceLLM`、`RenderForDisplay` 过滤 `AudienceUI`。要让 UI 看到原文、模型看展开版：`runner.Send(ctx, expandedBody, agent.WithSendDisplay("@srv1 status"))` —— 注入的是 `DisplayTextBlock`（`Audience = ToUI`），不是过去的 `MetadataBlock`。`Steer` 同理走 `WithSteerDisplay`。
 - **agent 不拥有 Store**：宿主应用自行决定持久化模型；需要跨进程 JSON 往返时使用 `agent/blocks` 的 `Encode` / `Decode` / `EncodeAll` / `DecodeAll` 保留 block 类型判别符，避免 `map[string]any` 漂移。
 - `EventRetry` 是 ChatStream 短暂失败重试时发的（带 `Event.Retry *RetryEvent`），与 `EventError` 致命终止区分，UI 渲染要分开。

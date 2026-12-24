@@ -21,11 +21,11 @@ const (
 	// an in-progress "retrying…" indicator. Always carries Event.Retry.
 	EventRetry
 	// EventSteerConsumed signals that a queued Steer message has been
-	// appended to the conversation and will be visible to the LLM on the
-	// next request. Emitted once per consumed entry, in queue order, at the
+	// appended to the conversation and will be carried by the turn's next
+	// model request. Emitted once per consumed entry, in queue order, at the
 	// drain points inside runTurn. Carries the user-visible text in Delta
-	// (displayText if WithSteerDisplay was used, else the LLM text), and
-	// the queue identifier in SteerID. UIs use this to finalize the current
+	// (displayText if WithSteerDisplay was used, else the LLM text), the
+	// steered content in Blocks, and the queue identifier in SteerID. UIs use this to finalize the current
 	// assistant bubble, insert the user turn, and open a fresh assistant
 	// stream — without it, queued messages silently bleed into the next LLM
 	// call and the UI can't tell the model reacted to them.
@@ -124,10 +124,13 @@ type RetryEvent struct {
 }
 
 type Event struct {
-	Kind       EventKind
-	TurnID     string
-	Delta      string
-	SteerID    string
+	Kind    EventKind
+	TurnID  string
+	Delta   string
+	SteerID string
+	// Blocks is the steered content when Kind == EventSteerConsumed (without
+	// the WithSteerDisplay block).
+	Blocks     []ContentBlock
 	Tool       *ToolEvent
 	Usage      *Usage
 	Error      error

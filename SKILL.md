@@ -80,7 +80,7 @@ Sync sugar when you don't want to consume the iter yourself:
 err := runner.Wait(ctx, "do the task")  // Send + drain
 ```
 
-`runner.Resend(ctx)` re-emits the last user message (e.g. after a transient provider error). `runner.Steer(ctx, text, opts...)` injects guidance into the **active** turn; if no turn is in flight it returns `agent.ErrSteerNoActiveTurn`.
+`runner.Resend(ctx)` re-emits the last user message (e.g. after a transient provider error). `runner.Steer(ctx, text, opts...)` injects guidance into the **active** turn; if no turn is in flight it returns `agent.ErrSteerNoActiveTurn`. `runner.SteerBlocks(ctx, blocks, opts...)` does the same with images and other blocks. A steer is appended and reported (`EventSteerConsumed`) only when another model request of that turn carries it; if the turn ends first (MaxSteps, stop hook, cancel, provider error, abandoned iterator), collect it once with `runner.TakeUndeliveredSteers()` — no later turn picks it up.
 
 ## Event Model
 

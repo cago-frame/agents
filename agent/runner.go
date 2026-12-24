@@ -3,6 +3,8 @@ package agent
 import (
 	"context"
 	"iter"
+	"slices"
+	"strings"
 	"sync"
 
 	"github.com/cago-frame/agents/provider"
@@ -23,9 +25,14 @@ type Runner struct {
 	// turn is "winding down" but Steer would still accept. steerOpen is
 	// set false the moment the turn decides to exit, so any subsequent
 	// Steer cleanly returns ErrSteerNoActiveTurn.
-	steerOpen  bool
-	steerMu    sync.Mutex
-	steerQueue []steerEntry
+	//
+	// steerQueue holds what the open turn may still consume; undelivered
+	// holds what closed turns left behind until the host takes it. All three
+	// are guarded by mu: accepting a Steer and closing the window must be
+	// atomic, or a message can be queued after the last drain.
+	steerOpen   bool
+	steerQueue  []steerEntry
+	undelivered []steerEntry
 }
 
 // SteerOption tunes Steer behavior; sealed.
@@ -57,8 +64,17 @@ func WithSteerDisplay(displayText string) SteerOption {
 
 type steerEntry struct {
 	id          string
-	text        string
+	blocks      []ContentBlock
 	displayText string
+}
+
+// UndeliveredSteer is an accepted Steer whose turn ended before a model request
+// could carry it.
+type UndeliveredSteer struct {
+	ID     string
+	Blocks []ContentBlock
+	// DisplayText is the WithSteerDisplay value, empty if none was given.
+	DisplayText string
 }
 
 func (r *Runner) Conversation() *Conversation { return r.conv }
@@ -316,16 +332,28 @@ func asToolHookEntries[T any](src []hookEntry[T]) []ToolHookEntry[T] {
 	return out
 }
 
-// Steer enqueues a user message to be injected at the next safe point in the
-// current turn (after tool dispatch, or after a no-tool LLM completion via
-// auto-continuation, before the next LLM call). Returns ErrSteerNoActiveTurn
-// if the turn has already decided to exit — at that point use Send to start
-// a new turn instead.
+// Steer enqueues a text message to be injected into the current turn. It is
+// SteerBlocks with a single TextBlock.
+func (r *Runner) Steer(ctx context.Context, text string, opts ...SteerOption) error {
+	return r.SteerBlocks(ctx, []ContentBlock{TextBlock{Text: text}}, opts...)
+}
+
+// SteerBlocks enqueues a user message made of blocks (text, images, ...) to be
+// injected at the next safe point in the current turn (after tool dispatch, or
+// after a no-tool LLM completion via auto-continuation, before the next LLM
+// call). Returns ErrSteerNoActiveTurn if the turn has already decided to exit —
+// at that point use Send to start a new turn instead.
+//
+// A message accepted here is appended to the conversation and reported with
+// EventSteerConsumed only when another model request of this turn carries it.
+// If the turn ends first (MaxSteps, stop hook, cancel, provider error,
+// abandoned iterator) it is neither, and waits for TakeUndeliveredSteers; no
+// later turn picks it up.
 //
 // SteerOption can attach a display-only block via WithSteerDisplay; the
 // block remains in the conversation for UI projection (Audience = ToUI) but
 // BuildRequest strips it before the LLM sees it.
-func (r *Runner) Steer(ctx context.Context, text string, opts ...SteerOption) error {
+func (r *Runner) SteerBlocks(_ context.Context, blocks []ContentBlock, opts ...SteerOption) error {
 	cfg := &steerConfig{}
 	for _, o := range opts {
 		o(cfg)
@@ -333,127 +361,133 @@ func (r *Runner) Steer(ctx context.Context, text string, opts ...SteerOption) er
 	if cfg.id == "" {
 		cfg.id = newConvID()
 	}
+	entry := steerEntry{id: cfg.id, blocks: append([]ContentBlock(nil), blocks...), displayText: cfg.displayText}
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	if !r.steerOpen {
-		r.mu.Unlock()
 		return ErrSteerNoActiveTurn
 	}
-	r.mu.Unlock()
-	r.steerMu.Lock()
-	r.steerQueue = append(r.steerQueue, steerEntry{id: cfg.id, text: text, displayText: cfg.displayText})
-	r.steerMu.Unlock()
+	r.steerQueue = append(r.steerQueue, entry)
 	return nil
 }
 
-// RemovePendingSteer removes queued Steer messages matching id before they
-// are consumed at a safe point. It returns false when id is empty or no pending
-// entry matched; already-consumed steers cannot be removed.
+// RemovePendingSteer removes Steer messages matching id that have neither been
+// consumed nor taken. It returns false when id is empty or nothing matched.
 func (r *Runner) RemovePendingSteer(id string) bool {
 	if id == "" {
 		return false
 	}
-	r.steerMu.Lock()
-	defer r.steerMu.Unlock()
-	if len(r.steerQueue) == 0 {
-		return false
-	}
-	next := r.steerQueue[:0]
-	removed := false
-	for _, e := range r.steerQueue {
-		if e.id == id {
-			removed = true
-			continue
-		}
-		next = append(next, e)
-	}
-	for i := len(next); i < len(r.steerQueue); i++ {
-		r.steerQueue[i] = steerEntry{}
-	}
-	r.steerQueue = next
-	return removed
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	match := func(e steerEntry) bool { return e.id == id }
+	before := len(r.undelivered) + len(r.steerQueue)
+	r.undelivered = slices.DeleteFunc(r.undelivered, match)
+	r.steerQueue = slices.DeleteFunc(r.steerQueue, match)
+	return len(r.undelivered)+len(r.steerQueue) < before
 }
 
-func (r *Runner) drainSteer() []steerEntry {
-	r.steerMu.Lock()
-	defer r.steerMu.Unlock()
-	if len(r.steerQueue) == 0 {
-		return nil
-	}
-	out := r.steerQueue
-	r.steerQueue = nil
-	return out
-}
-
-// ClearPendingSteers drops all queued Steer messages that have not yet been
-// consumed and returns their IDs in queue order.
+// ClearPendingSteers drops all Steer messages that have neither been consumed
+// nor taken and returns their IDs in the order they were accepted.
 func (r *Runner) ClearPendingSteers() []string {
-	r.steerMu.Lock()
-	defer r.steerMu.Unlock()
-	if len(r.steerQueue) == 0 {
-		return nil
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	pending := slices.Concat(r.undelivered, r.steerQueue)
+	ids := make([]string, 0, len(pending))
+	for _, e := range pending {
+		ids = append(ids, e.id)
 	}
-	ids := make([]string, 0, len(r.steerQueue))
-	for _, e := range r.steerQueue {
-		if e.id != "" {
-			ids = append(ids, e.id)
-		}
-	}
-	clear(r.steerQueue)
-	r.steerQueue = nil
+	r.undelivered, r.steerQueue = nil, nil
 	return ids
 }
 
-// consumeSteerQueue drains the steer queue, appends each entry as a user
-// message, and emits one EventSteerConsumed per entry. Returns false iff
-// yield returned false (consumer abandoned the iter) so callers can unwind.
-func (r *Runner) consumeSteerQueue(ctx context.Context, turnID string, yield func(Event) bool) bool {
-	return r.appendAndEmitSteers(ctx, turnID, r.drainSteer(), yield)
+// TakeUndeliveredSteers returns, once and in the order they were accepted, the
+// Steer messages left behind by turns that have ended. Call it after the turn's
+// events have been drained or abandoned.
+func (r *Runner) TakeUndeliveredSteers() []UndeliveredSteer {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]UndeliveredSteer, 0, len(r.undelivered))
+	for _, e := range r.undelivered {
+		out = append(out, UndeliveredSteer{ID: e.id, Blocks: e.blocks, DisplayText: e.displayText})
+	}
+	r.undelivered = nil
+	return out
 }
 
-// appendAndEmitSteers commits an already-drained batch (used at the no-tool
-// auto-continue path that needs to inspect len > 0 before deciding to loop).
-// Mirrors consumeSteerQueue's emit-after-append ordering.
-func (r *Runner) appendAndEmitSteers(ctx context.Context, turnID string, pending []steerEntry, yield func(Event) bool) bool {
-	for _, e := range pending {
-		content := []ContentBlock{TextBlock{Text: e.text}}
+// closeSteerWindow shuts the Steer window and sets aside what was still queued,
+// so later Steer calls fail and nothing bleeds into the next turn.
+func (r *Runner) closeSteerWindow() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.closeSteerWindowLocked()
+}
+
+func (r *Runner) closeSteerWindowLocked() {
+	r.steerOpen = false
+	r.undelivered = append(r.undelivered, r.steerQueue...)
+	r.steerQueue = nil
+}
+
+func (r *Runner) hasQueuedSteers() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.steerQueue) > 0
+}
+
+// consumeSteers moves what is queued right now into the conversation, emitting
+// one EventSteerConsumed per entry. Call it only when a model request follows.
+// With closeIfEmpty an empty queue closes the window in the same critical
+// section. Entries are taken one at a time, so whatever a cancel or an
+// abandoned iterator cuts off stays queued. ok is false iff yield returned
+// false.
+func (r *Runner) consumeSteers(ctx context.Context, turnID string, closeIfEmpty bool, yield func(Event) bool) (n int, ok bool) {
+	r.mu.Lock()
+	queued := len(r.steerQueue)
+	if queued == 0 && closeIfEmpty {
+		r.steerOpen = false
+	}
+	r.mu.Unlock()
+
+	for n < queued && ctx.Err() == nil {
+		r.mu.Lock()
+		if len(r.steerQueue) == 0 {
+			r.mu.Unlock()
+			break
+		}
+		e := r.steerQueue[0]
+		r.steerQueue = slices.Delete(r.steerQueue, 0, 1)
+		r.mu.Unlock()
+		n++
+
+		content := append([]ContentBlock(nil), e.blocks...)
 		if e.displayText != "" {
 			content = append(content, DisplayTextBlock{Text: e.displayText})
 		}
 		r.conv.Append(Message{Role: RoleUser, Content: content})
 
 		// Prefer displayText for UIs (e.g. raw @mention form); fall back to
-		// the LLM-facing text so the event always carries something.
+		// the LLM-facing text.
 		shown := e.displayText
 		if shown == "" {
-			shown = e.text
+			shown = steerText(e.blocks)
 		}
-		ev := Event{Kind: EventSteerConsumed, TurnID: turnID, Delta: shown, SteerID: e.id}
+		ev := Event{Kind: EventSteerConsumed, TurnID: turnID, Delta: shown, Blocks: e.blocks, SteerID: e.id}
 		r.dispatcher.emit(ctx, ev)
 		if !yield(ev) {
-			return false
+			return n, false
 		}
 	}
-	return true
+	return n, true
 }
 
-// dropSteerQueue discards any queued steers without processing them. Called
-// at exit paths where there's no LLM call coming (cancel / error / max-steps
-// / stop hook); leaving them queued would leak into a subsequent Send.
-func (r *Runner) dropSteerQueue() {
-	r.steerMu.Lock()
-	r.steerQueue = nil
-	r.steerMu.Unlock()
-}
-
-// closeSteerWindow shuts the Steer window and drops any unprocessed queue.
-// Used at every non-cancel/non-error exit path before emitting EventTurnEnd
-// so concurrent Steer calls fail cleanly and stale messages can't bleed into
-// the next Send.
-func (r *Runner) closeSteerWindow() {
-	r.mu.Lock()
-	r.steerOpen = false
-	r.mu.Unlock()
-	r.dropSteerQueue()
+func steerText(blocks []ContentBlock) string {
+	var sb strings.Builder
+	for _, b := range blocks {
+		if t, ok := b.(TextBlock); ok {
+			sb.WriteString(t.Text)
+		}
+	}
+	return sb.String()
 }
 
 // Cancel cancels the active turn with the given reason.

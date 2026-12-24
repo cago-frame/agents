@@ -174,42 +174,50 @@ func run(ctx context.Context, cfg *config, in map[string]any) (*agent.ToolResult
 		defer cancel()
 	}
 
-	cmd := exec.CommandContext(runCtx, cfg.shell, append(cfg.shellArgs, resolvedCmd)...) //nolint:gosec // command is a deliberate tool input
-	if cfg.cwd != "" {
-		cmd.Dir = cfg.cwd
-	}
-	if cfg.env != nil {
-		cmd.Env = cfg.env
-	}
-	group := newProcGroup(cmd)
-	cmd.Cancel = group.kill
-
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, fmt.Errorf("bash: stdout pipe: %w", err)
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return nil, fmt.Errorf("bash: stderr pipe: %w", err)
-	}
-	if err := cmd.Start(); err != nil {
+	// 取消的 ctx 不再传给进程本身（转后台后要活过本次调用），启动前自己查一次。
+	if err := runCtx.Err(); err != nil {
 		return nil, fmt.Errorf("bash: start: %w", err)
 	}
-	group.started()
-	defer group.release()
+	proc, err := startProcess(cfg, resolvedCmd)
+	if err != nil {
+		return nil, err
+	}
 
 	maxBytes := cfg.maxBytes
 	if maxBytes <= 0 {
 		maxBytes = truncate.DefaultMaxBytes
 	}
 	collector := newCollector(maxBytes)
+	fg := &foreground{
+		command:   command,
+		startedAt: time.Now(),
+		turn:      runCtx,
+		proc:      proc,
+		output:    collector,
+		moved:     make(chan struct{}),
+		done:      make(chan struct{}),
+	}
+	if cfg.jobs != nil {
+		cfg.jobs.track(fg)
+	}
+	go func() {
+		cfg.jobs.settle(fg, proc.wait(collector.write))
+	}()
 
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go pump(&wg, stdout, collector)
-	go pump(&wg, stderr, collector)
-	awaitPumps(runCtx, &wg, stdout, stderr)
-	waitErr := cmd.Wait()
+	select {
+	case <-fg.done:
+	case <-fg.moved:
+	case <-runCtx.Done():
+		if cfg.jobs.untrack(fg) {
+			proc.cancel()
+			<-fg.done
+		}
+	}
+	// 已经转后台的命令只回一次 shell id，即使它紧接着就结束了。
+	if fg.job != nil {
+		return movedResult(fg.job.ID), nil
+	}
+	waitErr := fg.waitErr
 	collector.close()
 
 	full := collector.bytes()
@@ -289,6 +297,7 @@ func buildNotice(tr truncate.Result, tempPath string, maxBytes int) string {
 // 并保留尾部 ~2× maxBytes 在内存。
 type collector struct {
 	mu        sync.Mutex
+	job       *Job // 非 nil 时输出改写进后台任务
 	maxBytes  int
 	cap       int
 	buf       *bytes.Buffer
@@ -308,6 +317,10 @@ func newCollector(maxBytes int) *collector {
 func (c *collector) write(p []byte) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.job != nil {
+		c.job.write(p)
+		return
+	}
 	c.totalSize += len(p)
 	if c.tmp == nil && c.totalSize > c.maxBytes {
 		// 超出阈值：开 temp file，把目前为止全输出写进去
@@ -329,6 +342,25 @@ func (c *collector) write(p []byte) {
 		excess := c.buf.Len() - c.cap
 		_ = c.buf.Next(excess)
 	}
+}
+
+// handOver 把已收到的全部输出交给 job，之后的输出直接写进 job。
+// 超过内存尾部上限的部分从 temp file 取回；temp file 此后无人引用，删掉。
+func (c *collector) handOver(j *Job) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	history := c.buf.Bytes()
+	if c.tmp != nil {
+		_ = c.tmp.Close()
+		if full, err := os.ReadFile(c.tmpName); err == nil {
+			history = full
+		}
+		_ = os.Remove(c.tmpName)
+		c.tmp = nil
+	}
+	j.write(history)
+	c.buf = &bytes.Buffer{}
+	c.job = j
 }
 
 func (c *collector) bytes() []byte {
@@ -382,13 +414,13 @@ func awaitPumps(ctx context.Context, wg *sync.WaitGroup, pipes ...io.Closer) {
 	}
 }
 
-func pump(wg *sync.WaitGroup, r io.Reader, c *collector) {
+func pump(wg *sync.WaitGroup, r io.Reader, sink func([]byte)) {
 	defer wg.Done()
 	buf := make([]byte, 4096)
 	for {
 		n, err := r.Read(buf)
 		if n > 0 {
-			c.write(buf[:n])
+			sink(buf[:n])
 		}
 		if err != nil {
 			return

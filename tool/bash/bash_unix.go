@@ -38,11 +38,12 @@ func (g *procGroup) kill() error {
 	if g.cmd.Process == nil {
 		return nil
 	}
-	pgid, err := syscall.Getpgid(g.cmd.Process.Pid)
-	if err != nil {
+	// Setpgid makes the group id the shell's pid. Asking the kernel for it fails once
+	// the shell has exited, while its children are still in the group.
+	if err := syscall.Kill(-g.cmd.Process.Pid, syscall.SIGKILL); err != nil {
 		return g.cmd.Process.Kill()
 	}
-	return syscall.Kill(-pgid, syscall.SIGKILL)
+	return nil
 }
 
 // release frees per-command resources after cmd.Wait; nothing to do on unix.
